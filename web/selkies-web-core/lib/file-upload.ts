@@ -35,15 +35,20 @@
  */
 import { sessionAuthHeaders } from './session-token.ts';
 import { randomId } from './util.ts';
-import { elementByTag, isTag, messageOf } from './narrow.ts';
+import { elementByTag, fields, isTag, messageOf } from './narrow.ts';
 
 const UPLOAD_CHUNK_BYTES = 64 * 1024 * 1024;
+
+/** Whether the server's file transfer setting allows a direction, defaulting to both until it arrives. */
+export function fileTransferAllowed(setting: unknown, direction: 'upload' | 'download'): boolean {
+    return !Array.isArray(setting) || setting.includes(direction);
+}
 
 /** The upload handlers a core wires to its page. */
 export interface FileUploader {
   /** Uploads one file to the given destination path, reporting progress. */
   uploadFileObject: (file: File, pathToSend: string) => Promise<void>;
-  /** Opens the hidden file picker; a `requestFileUpload` event whose `detail.directory` names a directory under the file-manager root sends the picked files there rather than to the root. */
+  /** Opens the picker or accepts a dashboard drop in `detail.transfer`. Both take the destination from `detail.directory`. */
   handleRequestFileUpload: (event?: CustomEvent) => void;
   /** Uploads the picker's files sequentially. */
   handleFileInputChange: (event: Event) => Promise<void>;
@@ -186,9 +191,10 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
      * entry's `fullPath` preserves a dropped directory's internal structure;
      * the fallback rebuilds it from the recursion for browsers without one.
      * @param entry The dropped entry.
+     * @param directory Destination under the file-manager root.
      * @param basePathFallback Parent path when `fullPath` is absent.
      */
-    async function handleDroppedEntry(entry: FileSystemEntry, basePathFallback = ""): Promise<void> {
+    async function handleDroppedEntry(entry: FileSystemEntry, directory: string, basePathFallback = ""): Promise<void> {
         let pathToSend: string;
         if (entry.fullPath && typeof entry.fullPath === 'string' && entry.fullPath !== entry.name &&
             (entry.fullPath.includes('/') || entry.fullPath.includes('\\'))) {
@@ -201,12 +207,13 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
         }
 
         if (isFileEntry(entry)) {
+            const destination = directory ? `${directory}/${pathToSend}` : pathToSend;
             try {
                 const file = await getFileFromEntry(entry);
-                await uploadFileObject(file, pathToSend);
+                await uploadFileObject(file, destination);
             } catch (err) {
-                console.error(`Error processing file ${pathToSend}: ${String(err)}`);
-                post({ status: 'error', fileName: pathToSend, message: `Error processing file: ${messageOf(err) || String(err)}` });
+                console.error(`Error processing file ${destination}: ${String(err)}`);
+                post({ status: 'error', fileName: destination, message: `Error processing file: ${messageOf(err) || String(err)}` });
             }
         } else if (isDirectoryEntry(entry)) {
             const dirReader = entry.createReader();
@@ -214,7 +221,7 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
             do {
                 entries = await new Promise<FileSystemEntry[]>((resolve, reject) => dirReader.readEntries(resolve, reject));
                 for (const subEntry of entries) {
-                    await handleDroppedEntry(subEntry, pathToSend);
+                    await handleDroppedEntry(subEntry, directory, pathToSend);
                 }
             } while (entries.length > 0);
         }
@@ -222,12 +229,15 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
 
     function handleRequestFileUpload(event?: CustomEvent): void {
         if (!canUpload()) {
-            console.log("File upload blocked (shared/viewer session).");
             return;
         }
-        const detail = (event as CustomEvent<Record<string, unknown>> | undefined)?.detail as { directory?: unknown } | undefined;
-        const directory = detail?.directory;
-        pickerDirectory = typeof directory === 'string' ? directory.replace(/^\/+|\/+$/g, '') : '';
+        const detail = fields(event?.detail);
+        const directory = typeof detail.directory === 'string' ? detail.directory.replace(/^\/+|\/+$/g, '') : '';
+        if (detail.transfer && typeof DataTransfer !== 'undefined' && detail.transfer instanceof DataTransfer) {
+            void uploadDrop(detail.transfer, directory);
+            return;
+        }
+        pickerDirectory = directory;
         const hiddenInput = elementByTag('globalFileInput', 'input');
         if (!hiddenInput) {
             console.error("Global file input not found!");
@@ -268,41 +278,40 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
 
     function handleDragOver(ev: DragEvent): void {
         ev.preventDefault();
-        ev.dataTransfer!.dropEffect = canUpload() ? 'copy' : 'none';
+        const transfer = ev.dataTransfer;
+        if (transfer) transfer.dropEffect = canUpload() && transfer.types.includes('Files') ? 'copy' : 'none';
     }
 
     async function handleDrop(ev: DragEvent): Promise<void> {
         ev.preventDefault();
         ev.stopPropagation();
-        if (!canUpload()) {
-            console.log("File upload via drag-drop blocked (shared/viewer session).");
-            return;
+        if (canUpload() && ev.dataTransfer) await uploadDrop(ev.dataTransfer, '');
+    }
+
+    /**
+     * Takes every entry or File while the drop's data store is readable.
+     * Browsers protect the store again as soon as the event handler yields.
+     * @param transfer The native drop on the stream or the dashboard listing.
+     * @param directory Destination under the file-manager root.
+     */
+    async function uploadDrop(transfer: DataTransfer, directory: string): Promise<void> {
+        const dropped: (FileSystemEntry | File)[] = [];
+        for (const item of Array.from(transfer.items ?? [])) {
+            if (item.kind !== 'file') continue;
+            const source = item.webkitGetAsEntry?.() ?? item.getAsFile();
+            if (source) dropped.push(source);
         }
-        if (!beginOperation()) {
-            return;
+        if (!dropped.length) {
+            for (const file of Array.from(transfer.files)) dropped.push(file);
         }
+        if (!dropped.length || !beginOperation()) return;
         try {
-            const entriesToProcess: FileSystemEntry[] = [];
-            const transfer = ev.dataTransfer!;
-            if (transfer.items) {
-                for (let i = 0; i < transfer.items.length; i++) {
-                    const item = transfer.items[i];
-                    if (item.kind !== 'file') continue;
-                    const entry = typeof item.webkitGetAsEntry === 'function' ? item.webkitGetAsEntry() : null;
-                    if (entry) entriesToProcess.push(entry);
-                }
-            } else if (transfer.files.length > 0) {
-                for (let i = 0; i < transfer.files.length; i++) {
-                    await uploadFileObject(transfer.files[i], transfer.files[i].name);
-                }
-                return;
+            for (const source of dropped) {
+                if ('isFile' in source) await handleDroppedEntry(source, directory);
+                else await uploadFileObject(source, directory ? `${directory}/${source.name}` : source.name);
             }
-            try {
-                for (const entry of entriesToProcess) await handleDroppedEntry(entry);
-            } catch (error) {
-                const errorMsg = `Error during sequential upload: ${messageOf(error) || String(error)}`;
-                post({ status: 'error', fileName: 'N/A', message: errorMsg });
-            }
+        } catch (error) {
+            post({ status: 'error', fileName: 'N/A', message: messageOf(error) || String(error) });
         } finally {
             operationInFlight = false;
         }

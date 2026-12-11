@@ -4,6 +4,11 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+/**
+ * The dashboard's Files panel. Drops upload into the open directory, and each
+ * row offers its file or folder archive through a native drag or Download.
+ * @module
+ */
 "use client"
 
 import * as React from "react"
@@ -61,6 +66,23 @@ type FileManagerView = "details" | "list" | "cards"
 
 /** Listings by directory path, `""` being the file-manager root. */
 type Listings = Record<string, FileManagerItem[]>
+
+/** The existing download route for a file or a folder archive, relative to the session page. */
+function downloadPath(item: FileManagerItem): string {
+  return item.is_dir
+    ? `api/file-manager/zip?path=${encodeURIComponent(item.path)}`
+    : `api/files/${item.path.split("/").map(encodeURIComponent).join("/")}`
+}
+
+/** Download as an attachment so the streaming page keeps its session open. */
+function downloadItem(item: FileManagerItem): void {
+  const anchor = document.createElement("a")
+  anchor.href = withSessionToken(downloadPath(item))
+  anchor.download = ""
+  document.body.appendChild(anchor)
+  anchor.click()
+  anchor.remove()
+}
 
 function normalizePath(path: string): string {
   if (!path || path === "/") return ""
@@ -250,25 +272,6 @@ export function FileManager({
     [ensureLoaded]
   )
 
-  // A download is a navigation rather than a fetch, so it cannot carry a
-  // header; the query token is what reaches the route in that case. A folder
-  // has no single file to fetch, so it goes to the archive route instead.
-  // Page-relative: the browser resolves them against this page.
-  const fileUrl = React.useCallback(
-    (entryPath: string) => {
-      const segments = entryPath.split("/").map((seg) => encodeURIComponent(seg))
-      return withSessionToken(["api/files", ...segments].join("/"))
-    },
-    []
-  )
-
-  const archiveUrl = React.useCallback(
-    (entryPath: string) => {
-      return withSessionToken(`api/file-manager/zip?path=${encodeURIComponent(entryPath)}`)
-    },
-    []
-  )
-
   const post = (action: string, body: unknown) => request(`${apiBase}/${action}`, body)
 
   // A file's name is not its download: the row's Download button is, so a
@@ -279,21 +282,6 @@ export function FileManager({
       if (item.is_dir) navigateTo(item.path)
     },
     [navigateTo]
-  )
-
-  // A save through an anchor's download attribute: a navigation to the same
-  // URL fires beforeunload before the request leaves, and the core tears the
-  // session down on that event even though the attachment keeps the tab.
-  const handleDownload = React.useCallback(
-    (item: FileManagerItem) => {
-      const anchor = document.createElement("a")
-      anchor.href = item.is_dir ? archiveUrl(item.path) : fileUrl(item.path)
-      anchor.download = ""
-      document.body.appendChild(anchor)
-      anchor.click()
-      anchor.remove()
-    },
-    [archiveUrl, fileUrl]
   )
 
   const handleCreateFolder = async () => {
@@ -336,7 +324,21 @@ export function FileManager({
   const entries = visible(listings[cwd])
 
   return (
-    <div className={cn("flex h-full flex-col overflow-hidden rounded-md border bg-card", className)}>
+    <div
+      className={cn("flex h-full flex-col overflow-hidden rounded-md border bg-card", className)}
+      onDragOver={(event) => {
+        event.preventDefault()
+        event.dataTransfer.dropEffect = canUpload && event.dataTransfer.types.includes("Files") ? "copy" : "none"
+      }}
+      onDrop={(event) => {
+        event.preventDefault()
+        if (canUpload && event.dataTransfer.types.includes("Files")) {
+          window.dispatchEvent(new CustomEvent("requestFileUpload", {
+            detail: { directory: cwd, transfer: event.dataTransfer },
+          }))
+        }
+      }}
+    >
       {/* Header */}
       <div className="shrink-0 border-b p-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -487,7 +489,6 @@ export function FileManager({
                 allowDownload={allowDownload}
                 t={t}
                 onOpen={handleOpenItem}
-                onDownload={handleDownload}
               />
             ))}
           </div>
@@ -501,7 +502,6 @@ export function FileManager({
                 allowDownload={allowDownload}
                 t={t}
                 onOpen={handleOpenItem}
-                onDownload={handleDownload}
               />
             ))}
           </div>
@@ -563,8 +563,6 @@ interface FileRowProps {
   t: (key: string, vars?: Record<string, unknown>) => string
   /** Called with the entry: a folder opens it; a file's name is not its download. */
   onOpen: (item: FileManagerItem) => void
-  /** Called with the entry to download it: a file as itself, a folder as an archive. */
-  onDownload: (item: FileManagerItem) => void
 }
 
 /**
@@ -581,10 +579,34 @@ interface FileRowProps {
  * right of the values under it.
  *
  * @param props The entry, the layout, whether files may be fetched, and the
- *     two things the row can be asked to do.
+ *     handler for opening folders.
  */
-function FileRow({ file, view, allowDownload, t, onOpen, onDownload }: FileRowProps) {
+function FileRow({ file, view, allowDownload, t, onOpen }: FileRowProps) {
   const Icon = file.is_dir ? Folder : FileIcon
+
+  /**
+   * Chromium hands a DownloadURL to desktop targets that accept a promised file.
+   * The drop carries no credentials. A plain URI would cause some file managers
+   * to save the address as a text file.
+   */
+  const startDrag = (event: React.DragEvent): void => {
+    if (!allowDownload) {
+      event.preventDefault()
+      return
+    }
+    const url = new URL(downloadPath(file), window.location.origin + window.location.pathname)
+    const type = file.is_dir ? "application/zip" : "application/octet-stream"
+    const name = file.name.replace(/:/g, "_") + (file.is_dir ? ".zip" : "")
+    event.dataTransfer.clearData()
+    event.dataTransfer.effectAllowed = "copy"
+    event.dataTransfer.setData("DownloadURL", `${type}:${name}:${url.href}`)
+  }
+
+  const dragProps = {
+    draggable: allowDownload,
+    onDragStart: startDrag,
+    title: allowDownload ? t("files.dragDownload") : undefined,
+  }
 
   // Every row carries the button: a file's downloads that file, a folder's
   // downloads the folder as an archive. The row's own click is the navigation,
@@ -597,7 +619,7 @@ function FileRow({ file, view, allowDownload, t, onOpen, onDownload }: FileRowPr
       aria-label={t("files.download")}
       title={t("files.download")}
       className="relative"
-      onClick={() => onDownload(file)}
+      onClick={() => downloadItem(file)}
     >
       <Download className="h-4 w-4" />
     </Button>
@@ -607,7 +629,7 @@ function FileRow({ file, view, allowDownload, t, onOpen, onDownload }: FileRowPr
 
   if (view === "details") {
     return (
-      <div className="relative grid grid-cols-[minmax(0,1fr)_2rem] items-center gap-3 border-b px-3 py-2 last:border-b-0 hover:bg-muted/50 sm:grid-cols-[minmax(0,1fr)_5rem_2rem] lg:grid-cols-[minmax(0,1fr)_5rem_10rem_2rem]">
+      <div {...dragProps} className="relative grid grid-cols-[minmax(0,1fr)_2rem] items-center gap-3 border-b px-3 py-2 last:border-b-0 hover:bg-muted/50 sm:grid-cols-[minmax(0,1fr)_5rem_2rem] lg:grid-cols-[minmax(0,1fr)_5rem_10rem_2rem]">
         {/* The overlay is what makes the whole row the target: the name button is
             the only focusable control, but it reaches past its own column to the
             row's edges, so the size and modification columns are not dead. The
@@ -628,7 +650,7 @@ function FileRow({ file, view, allowDownload, t, onOpen, onDownload }: FileRowPr
   }
 
   return (
-    <div className="flex items-center gap-3 rounded-md border bg-background p-3 hover:bg-muted/50">
+    <div {...dragProps} className="flex items-center gap-3 rounded-md border bg-background p-3 hover:bg-muted/50">
       <button
         type="button"
         onClick={() => onOpen(file)}

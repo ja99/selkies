@@ -131,7 +131,7 @@ import {
 import { ClipboardWorkerBridge, sendClipboardChunked } from './lib/clipboard-worker-bridge.ts';
 import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, STREAM_SIDE_CAP } from './lib/stream-density.ts';
 import {
-  createFileUploader
+  createFileUploader, fileTransferAllowed
 } from './lib/file-upload.ts';
 import { detectKeyboardLayout } from './lib/keyboard-layout.ts';
 import { currentColorScheme, onColorSchemeChange } from './lib/color-scheme.ts';
@@ -4806,7 +4806,10 @@ function handleDecodedVncStripeFrame(yPos: number, frame: VideoFrame): void {
 }
 
 /** HTTP uploads and the drag-drop/file-picker plumbing (lib/file-upload.ts); shared viewers never upload. */
-const fileUploader = createFileUploader({ canUpload: (): boolean => !isSharedMode });
+const fileUploader = createFileUploader({
+  canUpload: (): boolean => !isSharedMode && clientRole !== 'viewer' &&
+    fileTransferAllowed(lastServerSettings?.file_transfers?.value, 'upload'),
+});
 const handleRequestFileUpload = fileUploader.handleRequestFileUpload;
 const handleFileInputChange = fileUploader.handleFileInputChange;
 const handleDragOver = fileUploader.handleDragOver;

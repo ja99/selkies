@@ -20,7 +20,7 @@ declare global {
   function clearTimeout(id: ReturnType<typeof setTimeout> | null): void;
   /** An interval handle the page cleared to null: the platform takes it as no timer. */
   function clearInterval(id: ReturnType<typeof setInterval> | null): void;
-  /** The page's own events: a dashboard asks the core for the file picker with `requestFileUpload`. */
+  /** The page's own events: a dashboard asks the core for a file picker or passes a drop with `requestFileUpload`. */
   interface WindowEventMap {
     requestFileUpload: CustomEvent;
   }

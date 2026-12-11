@@ -10,12 +10,10 @@
 // websockets / webrtc: the server's upload and download routes, driven the
 // way the client drives them (POST /api/upload with the X-Upload-Path header
 // and the chunked X-Upload-* headers; GET /api/files/<name> and the directory
-// index), with the bytes compared on disk and on the wire; then both layouts
-// on a real page: the Files UI's upload button feeds the browser's file
-// chooser and the upload lands in the directory. The download then comes back
-// the way each dashboard offers it -- the file manager through the index it
-// renders in an iframe, whose link is both fetched and clicked, and Wish's
-// file manager through the Download button on the uploaded file's row. The
+// index), with the bytes compared on disk and on the wire. Every layout's
+// Files panel takes uploads from the file chooser and a drop into a subfolder.
+// Each view offers the file's URL to a native drag, and the row's Download
+// button hands the same bytes to the browser. The
 // websockets block also drives one file above the client's slicing threshold
 // through the page so the client's chunked path is exercised end to end.
 //
@@ -377,6 +375,28 @@ async function choose(page: Page, button: Locator, name: string, buffer: Buffer)
     }
 }
 
+/**
+ * Drag a listed name with the mouse. Read what the browser offers to a native
+ * destination during dragstart, while the data store is readable.
+ */
+async function dragOffer(dialog: Locator, name: string): Promise<string[]> {
+    const source = dialog.getByText(name, { exact: true });
+    const row = source.locator('xpath=ancestor::*[@draggable="true"][1]');
+    if (!await row.count()) return [];
+    const [offer] = await Promise.all([
+        row.evaluate((element) => new Promise<string[]>((resolve) => {
+            const timer = setTimeout(() => resolve([]), 5000);
+            element.ownerDocument.addEventListener('dragstart', (event) => {
+                clearTimeout(timer);
+                const data = event.dataTransfer;
+                resolve(data ? [data.effectAllowed, data.getData('DownloadURL'), data.getData('text/uri-list')] : []);
+            }, { once: true });
+        })),
+        source.dragTo(dialog.locator('nav')),
+    ]);
+    return offer;
+}
+
 /** Upload through the dashboard's controls and download through its file manager. */
 async function uiRoundTrip(res: Checks, page: Page, dashboard: string, mode: string): Promise<void> {
     const name = `${dashboard}-${mode}.bin`;
@@ -423,6 +443,9 @@ async function uiRoundTrip(res: Checks, page: Page, dashboard: string, mode: str
     // closes the session even though the attachment keeps the page.
     await sleep(2000);
     res.check(`${dashboard}: the download leaves the stream running`, (await framesSeen(page, mode)) > chunks);
+    const archiveUrl = new URL(`api/file-manager/zip?path=${encodeURIComponent(folder)}`, page.url()).href;
+    const [, archive] = await dragOffer(dialog, folder);
+    res.check(`${dashboard}: dragging a folder offers its ZIP archive`, archive === `application/zip:${folder}.zip:${archiveUrl}`, archive);
     // The folder the manager shows is where its Upload sends the picked
     // files: the request names it to the core's uploader.
     const inner = `${dashboard}-${mode}-in-folder.bin`;
@@ -436,7 +459,27 @@ async function uiRoundTrip(res: Checks, page: Page, dashboard: string, mode: str
         process.stdout.write(`      (upload into a folder: ${String(e)})\n`);
     }
     const target = onDisk(join(folder, inner));
+    await waitUploadEnd(page, `${folder}/${inner}`, 10);
     res.check(`${dashboard}: an upload from inside a folder lands in that folder`, (await waitFile(target, 10)) && fileSha(target) === sha(innerPayload), target);
+    const dropped = `drop # ${dashboard}.txt`;
+    const contents = 'host drop — café';
+    await dialog.locator('nav').evaluate((nav, { dropped, contents }) => {
+        const data = new DataTransfer();
+        data.items.add(new File([contents], dropped, { type: 'text/plain' }));
+        nav.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: data }));
+    }, { dropped, contents });
+    const landed = onDisk(join(folder, dropped));
+    res.check(`${dashboard}: a host drop lands in the open folder`, (await waitFile(landed, 5)) && readFileSync(landed, 'utf8') === contents);
+    await dialog.getByText(dropped, { exact: true }).waitFor();
+    const url = new URL(`api/files/${encodeURIComponent(folder)}/${encodeURIComponent(dropped)}`, page.url()).href;
+    for (const view of ['Details view', 'List view', 'Cards view']) {
+        await dialog.getByRole('button', { name: view }).click();
+        const [effect, download, uri] = await dragOffer(dialog, dropped);
+        res.check(`${dashboard}: ${view} offers the file to the host`, effect === 'copy' && uri === '' &&
+            download === `application/octet-stream:${dropped}:${url}`, [effect, download, uri]);
+    }
+    const offered = await page.request.get(url);
+    res.check(`${dashboard}: the drag URL returns the dropped bytes`, offered.ok() && (await offered.text()) === contents);
     await closeDialogs(page);
 }
 

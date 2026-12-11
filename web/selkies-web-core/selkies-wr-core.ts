@@ -91,7 +91,7 @@ import { Input, slotList, slotPlayerIndex } from "./lib/input.ts";
 import { publishViewerGrants } from "./lib/viewer-grants.ts";
 import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, STREAM_SIDE_CAP } from "./lib/stream-density.ts";
 import { createClipboardSync, createClipboardGestures, createDeferredClipboardWriter, createIncomingClipboard, createLocalClipboardSender, createTaggedClipboardFetch, clipboardPreviewMessage, reencodeBlobAsPng, localClipboardBlocker, digestedPayload } from "./lib/clipboard-sync.ts";
-import { createFileUploader } from "./lib/file-upload.ts";
+import { createFileUploader, fileTransferAllowed } from "./lib/file-upload.ts";
 import { ClipboardWorkerBridge, sendClipboardChunked } from './lib/clipboard-worker-bridge.ts';
 import { detectKeyboardLayout } from './lib/keyboard-layout.ts';
 import { currentColorScheme, onColorSchemeChange } from './lib/color-scheme.ts';
@@ -2569,7 +2569,10 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	};
 
 	/** HTTP uploads and the drag-drop and file-picker plumbing (`lib/file-upload.ts`); shared sessions never upload. */
-	const fileUploader = createFileUploader({ canUpload: (): boolean => !isSharedMode });
+	const fileUploader = createFileUploader({
+	  canUpload: (): boolean => !isSharedMode && clientRole !== CLIENT_VIEWER &&
+	    fileTransferAllowed(lastServerSettings?.file_transfers?.value, 'upload'),
+	});
 	const handleRequestFileUpload = fileUploader.handleRequestFileUpload;
 	const handleFileInputChange = fileUploader.handleFileInputChange;
 	const handleDragOver = fileUploader.handleDragOver;

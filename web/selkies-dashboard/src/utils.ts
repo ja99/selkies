@@ -27,6 +27,7 @@ import { getRoutePrefix, getStorageAppName, isMobileClient, isMacDesktop } from 
 import { urlFragmentKeyword } from "../../selkies-web-core/lib/page-url.ts";
 import { hardwareKeyboard } from "../../selkies-web-core/lib/hardware-keyboard.ts";
 import type { ServerSettingEntry } from "../../selkies-web-core/lib/conditional-settings.ts";
+import { fileTransferAllowed } from "../../selkies-web-core/lib/file-upload.ts";
 import { isRecord } from "../../selkies-web-core/lib/narrow.ts";
 import { screenScopedKey } from "../../selkies-web-core/lib/screen-scaling.ts";
 
@@ -278,9 +279,8 @@ export function computeRenderableSettings(serverSettings: ServerSettings | null)
 
   r.enableRateControl = shown('enable_rate_control');
   const transferValue = s.file_transfers?.value;
-  const transfers = Array.isArray(transferValue) ? transferValue.filter((t): t is string => typeof t === 'string') : undefined;
-  r.fileUpload = transfers !== undefined ? transfers.includes('upload') : true;
-  r.fileDownload = transfers !== undefined ? transfers.includes('download') : true;
+  r.fileUpload = fileTransferAllowed(transferValue, 'upload');
+  r.fileDownload = fileTransferAllowed(transferValue, 'download');
   // second_screen is effective availability (admin flag and backend capacity).
   r.secondScreen = s.second_screen?.value === true;
 
